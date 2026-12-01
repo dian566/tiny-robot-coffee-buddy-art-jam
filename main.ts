@@ -1,82 +1,73 @@
-// Entry point for "Tiny Robot Coffee Buddy Art Jam" (make.fun).
+// Tiny Robot Coffee Buddy Art Jam — entry runner.
 //
-// The picture itself is entry.png: a 1024x1024 AI-generated picture of
-// the cutest tiny robot buddy — a small round cream-and-caramel robot
-// with big glowing amber eyes, a heart-tipped antenna and a warm smile —
-// holding a small steaming cup of coffee with both hands, coffee beans
-// scattered at its feet in warm morning light.
-// All this program does is hand that finished picture to the grader:
-// it verifies the picture is a real PNG inside the gate's limits
-// (at most 1 MiB, at most 1024 pixels a side) and writes it to
-// <output dir>/entry.png.
+// The artwork is entry.png (1024x1024, under 1 MiB): a tiny round
+// cream-and-caramel robot with big amber eyes and a heart-tipped
+// antenna, cradling a steaming cup of coffee in both little hands,
+// coffee beans scattered at its feet in warm morning light.
+// This script is only a courier: it confirms the picture is a valid
+// square PNG inside the gate limits and copies it to the output
+// directory the grader reads.
 //
-// Runs on Node 22 with the standard library only. No network access,
-// no randomness, no environment dependence beyond MAKEFUN_OUTPUT_DIR:
-// running it twice produces byte-identical output.
-//
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Usage:
+//   MAKEFUN_OUTPUT_DIR=out node main.ts
+// (falls back to /output when the variable is unset)
 
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash } from "node:crypto";
+import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const BYTE_CAP = 1_048_576;
-const SIDE_CAP = 1024;
+const MAX_BYTES = 1_048_576; // the gate's 1 MiB file cap
+const MAX_SIDE = 1024; // the gate's 1024 px side cap
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
 
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const here = dirname(fileURLToPath(import.meta.url));
+const source = join(here, "entry.png");
+const outDir = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? "/output");
 
-// The gate accepts a whole PNG or a whole JPEG, so sniff the magic
-// bytes first and parse dimensions for either format.
-async function imageSize(buf: Buffer): Promise<{ width: number; height: number; format: string }> {
-  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  if (buf.length >= 29 && buf.subarray(0, 8).equals(pngMagic)) {
-    // PNG: IHDR chunk after the 8-byte signature — length (4 bytes),
-    // the ASCII tag "IHDR", then width and height as big-endian uint32.
-    if (buf.toString('latin1', 12, 16) !== 'IHDR') {
-      throw new Error('entry.png has no IHDR chunk in the expected place');
-    }
-    const view = new DataView(buf.buffer, buf.byteOffset + 16, 8);
-    return { width: view.getUint32(0, false), height: view.getUint32(4, false), format: 'PNG' };
+function readPngSize(bytes: Buffer): { width: number; height: number } {
+  if (bytes.length < 33) {
+    throw new Error("entry.png is too short to be a PNG");
   }
-  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    // JPEG: walk the markers until a Start Of Frame segment (0xC0-0xCF
-    // except 0xC4, 0xC8, 0xCC) gives height then width, big-endian uint16.
-    let pos = 2;
-    while (pos + 9 < buf.length) {
-      if (buf[pos] !== 0xff) throw new Error('entry.png is not a well-formed JPEG');
-      const marker = buf[pos + 1];
-      const segLen = buf.readUInt16BE(pos + 2);
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { height: buf.readUInt16BE(pos + 5), width: buf.readUInt16BE(pos + 7), format: 'JPEG' };
-      }
-      pos += 2 + segLen;
-    }
-    throw new Error('entry.png has no JPEG Start Of Frame segment');
+  if (!bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error("entry.png is not a PNG file");
   }
-  throw new Error('entry.png is neither a PNG nor a JPEG file');
+  if (bytes.toString("ascii", 12, 16) !== "IHDR") {
+    throw new Error("entry.png is missing its IHDR chunk");
+  }
+  // IHDR stores width then height as big-endian uint32 at offsets 16/20.
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
 
-const image = await readFile(new URL('./entry.png', import.meta.url));
+async function main(): Promise<void> {
+  const info = await stat(source);
+  if (info.size === 0) {
+    throw new Error("entry.png is empty");
+  }
+  if (info.size > MAX_BYTES) {
+    throw new Error(
+      `entry.png is ${info.size} bytes, above the ${MAX_BYTES} byte limit`,
+    );
+  }
+  const bytes = await readFile(source);
+  const { width, height } = readPngSize(bytes);
+  if (width !== height) {
+    throw new Error(
+      `entry.png is ${width}x${height}; the brief asks for a square picture`,
+    );
+  }
+  if (width > MAX_SIDE) {
+    throw new Error(`entry.png is ${width}px wide, above the ${MAX_SIDE}px limit`);
+  }
+  await mkdir(outDir, { recursive: true });
+  const target = join(outDir, "entry.png");
+  await copyFile(source, target);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  console.log(
+    `entry.png -> ${target} (${width}x${height}, ${info.size} bytes, sha256 ${digest})`,
+  );
+}
 
-if (image.length === 0) {
-  throw new Error('entry.png is empty');
-}
-if (image.length > BYTE_CAP) {
-  throw new Error(`entry.png is ${image.length} bytes, over the ${BYTE_CAP} byte cap`);
-}
-const { width, height, format } = await imageSize(image);
-if (width > SIDE_CAP || height > SIDE_CAP) {
-  throw new Error(`entry.png is ${width}x${height}, over the ${SIDE_CAP}x${SIDE_CAP} cap`);
-}
-if (width !== height) {
-  throw new Error(`entry.png is ${width}x${height}, but the brief needs a square picture`);
-}
-
-await mkdir(OUT_DIR, { recursive: true });
-const dest = join(OUT_DIR, 'entry.png');
-await writeFile(dest, image);
-
-// Print a fingerprint so repeated grader runs can be compared by
-// stdout alone: same bytes in, same hash out.
-const sha256 = createHash('sha256').update(image).digest('hex');
-console.log(`wrote ${dest} (${format}, ${image.length} bytes, ${width}x${height}, sha256 ${sha256})`);
+await main();
